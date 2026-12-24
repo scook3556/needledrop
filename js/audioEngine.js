@@ -3,6 +3,103 @@ const FETCH_TIMEOUT_MS = 8000;
 const PREFETCH_GAP_MS = 350;
 const MAX_INITIAL_PREFETCH = 7;
 
+const JUNK_KEYWORDS = [
+  'karaoke',
+  'lullaby',
+  'lullabies',
+  'rockabye',
+  'tribute',
+  'made famous',
+  'in the style of',
+  'instrumental',
+  '8-bit',
+  'ringtone',
+  'music box',
+  'kidz bop',
+  'acoustic cover',
+  'piano version',
+  'cover version'
+];
+
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Pick the best matching original track from iTunes Search results,
+ * strongly penalizing karaoke, lullaby, tribute, cover, and unrelated live/remix versions.
+ */
+export function selectBestItunesResult(results, song) {
+  if (!Array.isArray(results)) return null;
+  const candidates = results.filter((r) => r && r.previewUrl);
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  const targetTitle = normalizeText(song?.title);
+  const targetArtistFull = normalizeText(song?.artist);
+  const primaryArtistRaw = String(song?.artist || '').split(/\bfeat\.?\b|\bft\.?\b|&|,/i)[0];
+  const primaryArtist = normalizeText(primaryArtistRaw);
+  const targetCombined = `${targetTitle} ${targetArtistFull}`;
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    const trackRaw = String(item.trackName || '').toLowerCase();
+    const artistRaw = String(item.artistName || '').toLowerCase();
+    const collectionRaw = String(item.collectionName || '').toLowerCase();
+    const combinedRaw = `${trackRaw} ${artistRaw} ${collectionRaw}`;
+
+    const trackNorm = normalizeText(item.trackName);
+    const artistNorm = normalizeText(item.artistName);
+
+    let score = 0;
+
+    // Heavily penalize junk/cover/lullaby/karaoke keywords unless present in the real song metadata
+    for (const kw of JUNK_KEYWORDS) {
+      if (combinedRaw.includes(kw) && !targetCombined.includes(kw)) {
+        score -= 100;
+        break;
+      }
+    }
+
+    // Penalize live/remix versions when the song title itself doesn't ask for them
+    if ((trackRaw.includes('(live') || trackRaw.includes('- live') || trackRaw.includes('live at')) && !targetTitle.includes('live')) {
+      score -= 25;
+    }
+    if (trackRaw.includes('remix') && !targetTitle.includes('remix')) {
+      score -= 25;
+    }
+
+    // Reward artist match
+    if (primaryArtist && (artistNorm === primaryArtist || artistNorm.includes(primaryArtist) || primaryArtist.includes(artistNorm))) {
+      score += 50;
+    } else if (targetArtistFull && artistNorm.includes(targetArtistFull)) {
+      score += 50;
+    }
+
+    // Reward title match
+    if (targetTitle && (trackNorm === targetTitle || trackNorm.startsWith(targetTitle))) {
+      score += 30;
+    } else if (targetTitle && trackNorm.includes(targetTitle)) {
+      score += 15;
+    }
+
+    // Strict > preserves Apple's relevance ordering on ties
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+
+  return best;
+}
+
 export class AudioEngine {
   constructor(audioElement, callbacks = {}) {
     this.audio = audioElement;
@@ -159,14 +256,14 @@ export class AudioEngine {
 
       if (!result) {
         const query = encodeURIComponent(`${song.artist} ${song.title}`);
-        const searchUrl = `https://itunes.apple.com/search?term=${query}&media=music&entity=song&limit=1`;
+        const searchUrl = `https://itunes.apple.com/search?term=${query}&media=music&entity=song&limit=5`;
         const res = await fetch(searchUrl, { signal: controller.signal });
         if (!res.ok) {
           throw new Error(`iTunes API responded with ${res.status}`);
         }
         const data = await res.json();
         if (Array.isArray(data.results) && data.results.length > 0) {
-          result = data.results[0];
+          result = selectBestItunesResult(data.results, song);
         }
       }
 

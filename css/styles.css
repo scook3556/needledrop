@@ -2113,6 +2113,21 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.reveal-action-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.reveal-redo-btn {
+  min-height: 48px;
+  padding: 8px 14px;
+  border-radius: 15px;
+  font-size: 0.92rem;
+  white-space: nowrap;
+}
+
 .reveal-save-btn {
   min-height: 48px;
   border-radius: 15px;

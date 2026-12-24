@@ -417,7 +417,8 @@ export class TriviaUI {
       category,
       difficulty,
       isFinalRound,
-      revealed: false
+      revealed: false,
+      scoringDraft: createEmptyTurn().scoringDraft
     };
     this.state.screen = 'play';
     this.persistAndRender();
@@ -483,6 +484,41 @@ export class TriviaUI {
       category: this.state.currentTurn.category,
       difficulty: this.state.currentTurn.difficulty,
       isFinalRound: this.state.currentTurn.isFinalRound
+    });
+  }
+
+  /**
+   * Redo handler on Reveal screens: skips an unfair/suspect track (no points scored,
+   * tile NOT marked completed, same team stays up) and loads a fresh replacement.
+   */
+  redoCurrentTurn() {
+    this.stopLockInTimer();
+    this.audio.stop();
+    const turn = this.state.currentTurn;
+    const currentId = turn.songId || this.currentTrack?.song?.id;
+    if (currentId) {
+      markSongSkipped(this.state, currentId);
+    }
+    turn.songId = null;
+    turn.songDifficulty = null;
+    turn.revealed = false;
+    turn.scoringDraft = createEmptyTurn().scoringDraft;
+
+    if (turn.isFinalRound && this.state.finalRound) {
+      const nextResults = {};
+      for (const t of this.state.teams) {
+        nextResults[t.id] = null;
+      }
+      this.state.finalRound.results = nextResults;
+    }
+
+    saveState(this.state);
+    this.showToast('Track skipped — loading a replacement…');
+    this.loadTurnTrack({
+      bucketKey: turn.bucketKey,
+      category: turn.category,
+      difficulty: turn.difficulty,
+      isFinalRound: turn.isFinalRound
     });
   }
 
@@ -1541,6 +1577,10 @@ export class TriviaUI {
       else this.audio.replay();
     });
 
+    document.getElementById('btn-reveal-redo')?.addEventListener('click', () => {
+      this.redoCurrentTurn();
+    });
+
     if (isJeopardy) {
       this._bindJeopardyScoringEvents(turn, activeTeam);
     } else {
@@ -1585,9 +1625,14 @@ export class TriviaUI {
         </div>
       </div>
 
-      <button id="btn-save-next" type="button" class="btn btn-primary btn-lg btn-full reveal-save-btn">
-        Save ${ptsLabel} &amp; Next Turn
-      </button>
+      <div class="reveal-action-row">
+        <button id="btn-reveal-redo" type="button" class="btn btn-danger-outline reveal-redo-btn" title="Skip unfair/bad track and draw a replacement">
+          ↺ Redo
+        </button>
+        <button id="btn-save-next" type="button" class="btn btn-primary btn-lg reveal-save-btn">
+          Save ${ptsLabel} &amp; Next Turn
+        </button>
+      </div>
     `;
   }
 
@@ -1753,9 +1798,14 @@ export class TriviaUI {
         ` : ''}
       </div>
 
-      <button id="btn-jeop-save" type="button" class="btn btn-gold btn-lg btn-full reveal-save-btn" ${readyToSave ? '' : 'disabled'}>
-        Save &amp; Back to Board
-      </button>
+      <div class="reveal-action-row">
+        <button id="btn-reveal-redo" type="button" class="btn btn-danger-outline reveal-redo-btn" title="Skip unfair/bad track and draw a replacement">
+          ↺ Redo
+        </button>
+        <button id="btn-jeop-save" type="button" class="btn btn-gold btn-lg reveal-save-btn" ${readyToSave ? '' : 'disabled'}>
+          Save &amp; Back to Board
+        </button>
+      </div>
     `;
   }
 
@@ -1919,15 +1969,24 @@ export class TriviaUI {
           }).join('')}
         </div>
 
-        <button id="btn-final-finish" type="button" class="btn btn-gold btn-lg btn-full reveal-save-btn" ${allMarked ? '' : 'disabled'}>
-          Crown the Winner
-        </button>
+        <div class="reveal-action-row">
+          <button id="btn-reveal-redo" type="button" class="btn btn-danger-outline reveal-redo-btn" title="Skip unfair/bad track and draw a replacement">
+            ↺ Redo
+          </button>
+          <button id="btn-final-finish" type="button" class="btn btn-gold btn-lg reveal-save-btn" ${allMarked ? '' : 'disabled'}>
+            Crown the Winner
+          </button>
+        </div>
       </section>
     `;
 
     document.getElementById('btn-reveal-replay')?.addEventListener('click', () => {
       if (this.audio.isPlaying) this.audio.pause();
       else this.audio.replay();
+    });
+
+    document.getElementById('btn-reveal-redo')?.addEventListener('click', () => {
+      this.redoCurrentTurn();
     });
 
     this.root.querySelectorAll('[data-final-res]').forEach((btn) => {

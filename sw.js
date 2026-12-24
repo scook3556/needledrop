@@ -1,4 +1,4 @@
-const CACHE_NAME = 'needledrop-v3';
+const CACHE_NAME = 'needledrop-v4';
 
 const APP_SHELL = [
   './',
