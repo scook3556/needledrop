@@ -1,6 +1,33 @@
-import { createEmptyTurn } from './state.js';
+import { createEmptyTurn, DIFFICULTY_MODES } from './state.js';
 
 export const JEOPARDY_VALUES = [100, 200, 300, 400, 500];
+
+/**
+ * Return allowed song difficulty levels (1–5) for a difficultyMode ID.
+ */
+export function getAllowedDifficulties(difficultyMode = 'normal') {
+  const mode = DIFFICULTY_MODES.find((m) => m.id === difficultyMode);
+  return mode ? [...mode.levels] : [1, 2, 3, 4];
+}
+
+/**
+ * Pick a song from a pool, balancing across difficulty tiers for easy/normal/hard.
+ */
+function pickBalancedFromPool(pool, difficultyMode = 'normal') {
+  if (!pool || pool.length === 0) return null;
+  if (difficultyMode === 'chaos') {
+    return pickRandom(pool);
+  }
+  const byLevel = new Map();
+  for (const song of pool) {
+    const lvl = song.difficulty || 1;
+    if (!byLevel.has(lvl)) byLevel.set(lvl, []);
+    byLevel.get(lvl).push(song);
+  }
+  const levels = Array.from(byLevel.keys());
+  const chosenLevel = pickRandom(levels);
+  return pickRandom(byLevel.get(chosenLevel));
+}
 
 /**
  * Pick a random element from an array, or null if empty.
@@ -23,6 +50,8 @@ export function getMatchingSongs(
     genre = null,
     category = null,
     difficulty = null,
+    allowedDifficulties = null,
+    strictDifficulty = false,
     excludeIds = new Set()
   } = {}
 ) {
@@ -50,21 +79,43 @@ export function getMatchingSongs(
     return true;
   });
 
-  if (difficulty === null || difficulty === undefined) {
-    return basePool;
+  if (difficulty !== null && difficulty !== undefined) {
+    const exact = basePool.filter((s) => s.difficulty === difficulty);
+    if (exact.length > 0) return exact;
+    if (strictDifficulty) return [];
+
+    // Fallback to nearest available difficulty within the category/pool
+    if (basePool.length === 0) return [];
+    let minDiff = Infinity;
+    for (const s of basePool) {
+      const d = Math.abs((s.difficulty || 1) - difficulty);
+      if (d < minDiff) minDiff = d;
+    }
+    return basePool.filter((s) => Math.abs((s.difficulty || 1) - difficulty) === minDiff);
   }
 
-  const exact = basePool.filter((s) => s.difficulty === difficulty);
-  if (exact.length > 0) return exact;
+  if (Array.isArray(allowedDifficulties) && allowedDifficulties.length > 0) {
+    const allowedSet = new Set(allowedDifficulties);
+    const inBand = basePool.filter((s) => allowedSet.has(s.difficulty || 1));
+    if (inBand.length > 0) return inBand;
+    if (strictDifficulty) return [];
 
-  // Fallback to nearest available difficulty within the category/pool
-  if (basePool.length === 0) return [];
-  let minDiff = Infinity;
-  for (const s of basePool) {
-    const d = Math.abs((s.difficulty || 1) - difficulty);
-    if (d < minDiff) minDiff = d;
+    // Fallback to nearest difficulty to the requested band so games never dead-end
+    if (basePool.length === 0) return [];
+    let minDiff = Infinity;
+    for (const s of basePool) {
+      const lvl = s.difficulty || 1;
+      const d = Math.min(...allowedDifficulties.map((target) => Math.abs(lvl - target)));
+      if (d < minDiff) minDiff = d;
+    }
+    return basePool.filter((s) => {
+      const lvl = s.difficulty || 1;
+      const d = Math.min(...allowedDifficulties.map((target) => Math.abs(lvl - target)));
+      return d === minDiff;
+    });
   }
-  return basePool.filter((s) => Math.abs((s.difficulty || 1) - difficulty) === minDiff);
+
+  return basePool;
 }
 
 /**
@@ -79,6 +130,9 @@ export function pickSongForBucket(allSongs, state, bucketKey = null, { category 
     for (const id of extraExcludeIds) exclude.add(id);
   }
 
+  const difficultyMode = state.settings?.difficultyMode || 'normal';
+  const allowedDifficulties = getAllowedDifficulties(difficultyMode);
+
   if (state.mode === 'jeopardy' && category) {
     const catPool = getMatchingSongs(allSongs, { category, difficulty, excludeIds: exclude });
     return pickRandom(catPool);
@@ -91,17 +145,19 @@ export function pickSongForBucket(allSongs, state, bucketKey = null, { category 
       genres: state.settings.genres,
       decade: isDecade ? bucketKey : null,
       genre: isDecade ? null : bucketKey,
+      allowedDifficulties,
       excludeIds: exclude
     });
-    if (strictPool.length > 0) return pickRandom(strictPool);
+    if (strictPool.length > 0) return pickBalancedFromPool(strictPool, difficultyMode);
 
     // Fallback: relax the secondary filter so a bucket doesn't dead-end early
     const relaxedPool = getMatchingSongs(allSongs, {
       decade: isDecade ? bucketKey : null,
       genre: isDecade ? null : bucketKey,
+      allowedDifficulties,
       excludeIds: exclude
     });
-    return pickRandom(relaxedPool);
+    return pickBalancedFromPool(relaxedPool, difficultyMode);
   }
 
   // Race mode (or Jeopardy Final Round)
@@ -109,17 +165,21 @@ export function pickSongForBucket(allSongs, state, bucketKey = null, { category 
     const decPool = getMatchingSongs(allSongs, {
       decade: bucketKey,
       genres: state.settings.genres,
+      allowedDifficulties,
       excludeIds: exclude
     });
-    if (decPool.length > 0) return pickRandom(decPool);
+    if (decPool.length > 0) return pickBalancedFromPool(decPool, difficultyMode);
   }
 
   const anyPool = getMatchingSongs(allSongs, {
     decades: state.settings.decades,
     genres: state.settings.genres,
+    allowedDifficulties: state.mode === 'jeopardy' ? null : allowedDifficulties,
     excludeIds: exclude
   });
-  return pickRandom(anyPool);
+  return state.mode === 'jeopardy'
+    ? pickRandom(anyPool)
+    : pickBalancedFromPool(anyPool, difficultyMode);
 }
 
 /**
@@ -146,7 +206,9 @@ export function countAvailableSongs(allSongs, settings, mode) {
   }
   return getMatchingSongs(allSongs, {
     decades: settings.decades,
-    genres: settings.genres
+    genres: settings.genres,
+    allowedDifficulties: getAllowedDifficulties(settings.difficultyMode || 'normal'),
+    strictDifficulty: true
   }).length;
 }
 

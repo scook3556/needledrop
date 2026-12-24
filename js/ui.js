@@ -2,6 +2,9 @@ import {
   DECADES,
   GENRES,
   JEOPARDY_CATEGORIES,
+  DIFFICULTY_MODES,
+  DIFFICULTY_TIER_LABELS,
+  LOCK_IN_PRESETS,
   createEmptyTurn,
   addTeam,
   removeTeam,
@@ -84,6 +87,13 @@ export class TriviaUI {
     this.fetchError = null;
     this.playLoadToken = 0;
 
+    // Two-phase turn timer state (30s clip + adjustable lock-in countdown)
+    this.turnPhase = 'clip'; // 'clip' | 'lockin' | 'expired'
+    this.lockInRemaining = 30;
+    this.lockInRunning = false;
+    this.lockInRafId = null;
+    this.lockInLastTs = 0;
+
     this._bindGlobalControls();
     this._bindAudioCallbacks();
   }
@@ -96,6 +106,7 @@ export class TriviaUI {
         confirmText: 'Go Home',
         confirmClass: 'btn-primary',
         onConfirm: () => {
+          this.stopLockInTimer();
           this.audio.stop();
           this.state.screen = 'home';
           this.persistAndRender();
@@ -140,17 +151,34 @@ export class TriviaUI {
         }
       },
       onTimeUpdate: ({ remaining, progress, isPlaying }) => {
+        if (this.turnPhase !== 'clip') return;
         const timerEl = document.getElementById('play-timer');
-        const barEl = document.getElementById('play-countdown-fill');
+        const clipFill = document.getElementById('play-countdown-fill');
+        const lockFill = document.getElementById('lockin-countdown-fill');
         if (timerEl) timerEl.textContent = formatTimer(remaining);
-        if (barEl) barEl.style.width = `${(progress * 100).toFixed(2)}%`;
+        if (clipFill) clipFill.style.width = `${(progress * 100).toFixed(2)}%`;
+        if (lockFill) lockFill.style.width = '0%';
 
         const discEl = document.getElementById('vinyl-disc');
         const eqEl = document.getElementById('eq-bars');
         if (discEl) discEl.classList.toggle('spinning', isPlaying);
         if (eqEl) eqEl.classList.toggle('active', isPlaying);
       },
+      onClipEnded: () => {
+        if (this.state.screen !== 'play') return;
+        const lockSec = this._getLockInSeconds();
+        if (lockSec > 0) {
+          this.startLockInPhase(lockSec);
+        } else {
+          this.turnPhase = 'expired';
+          this.lockInRunning = false;
+          this.lockInRemaining = 0;
+          this.audio.playChime();
+          this.render();
+        }
+      },
       onStateChange: ({ isPlaying, isReady }) => {
+        if (this.turnPhase !== 'clip') return;
         const playBtn = document.getElementById('btn-play-pause');
         const replayBtn = document.getElementById('btn-replay-clip');
         const statusPill = document.getElementById('play-status-pill');
@@ -165,12 +193,14 @@ export class TriviaUI {
           replayBtn.disabled = !isReady;
         }
         if (statusPill && !this.isFetchingTrack && !this.fetchError) {
+          const lockSec = this._getLockInSeconds();
+          const phaseTag = lockSec > 0 ? 'Clip 1/2 • ' : '';
           if (isPlaying) {
             statusPill.className = 'mystery-status-pill playing';
-            statusPill.textContent = 'Now Playing • Mystery Track';
+            statusPill.textContent = `${phaseTag}Now Playing`;
           } else if (isReady) {
             statusPill.className = 'mystery-status-pill ready';
-            statusPill.textContent = 'Clip Ready • Tap Play';
+            statusPill.textContent = `${phaseTag}Tap Play`;
           }
         }
       },
@@ -223,7 +253,100 @@ export class TriviaUI {
     this.drawerBackdrop.classList.add('hidden');
   }
 
+  _getLockInSeconds() {
+    const val = this.state.settings.lockInSeconds;
+    return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(90, Math.round(val))) : 30;
+  }
+
+  stopLockInTimer() {
+    if (this.lockInRafId !== null) {
+      cancelAnimationFrame(this.lockInRafId);
+      this.lockInRafId = null;
+    }
+    this.lockInRunning = false;
+  }
+
+  resetTurnTimer() {
+    this.stopLockInTimer();
+    this.turnPhase = 'clip';
+    this.lockInRemaining = this._getLockInSeconds();
+  }
+
+  startLockInPhase(seconds = null) {
+    const total = seconds !== null ? seconds : this._getLockInSeconds();
+    this.stopLockInTimer();
+    if (total <= 0) {
+      this.turnPhase = 'expired';
+      this.lockInRemaining = 0;
+      this.audio.playChime();
+      this.render();
+      return;
+    }
+    this.turnPhase = 'lockin';
+    this.lockInRemaining = total;
+    this.lockInRunning = true;
+    this.lockInLastTs = performance.now();
+    this.render();
+    this._tickLockIn();
+  }
+
+  resumeLockIn() {
+    if (this.turnPhase !== 'lockin' || this.lockInRemaining <= 0) return;
+    this.lockInRunning = true;
+    this.lockInLastTs = performance.now();
+    this.render();
+    this._tickLockIn();
+  }
+
+  pauseLockIn() {
+    this.stopLockInTimer();
+    this.render();
+  }
+
+  _tickLockIn() {
+    if (!this.lockInRunning || this.turnPhase !== 'lockin' || this.state.screen !== 'play') {
+      this.stopLockInTimer();
+      return;
+    }
+    const now = performance.now();
+    const dt = Math.max(0, (now - this.lockInLastTs) / 1000);
+    this.lockInLastTs = now;
+    this.lockInRemaining = Math.max(0, this.lockInRemaining - dt);
+
+    const total = Math.max(1, this._getLockInSeconds());
+    const progress = Math.min(1, Math.max(0, 1 - this.lockInRemaining / total));
+    const urgent = this.lockInRemaining <= 5;
+
+    const timerEl = document.getElementById('play-timer');
+    const lockFill = document.getElementById('lockin-countdown-fill');
+    const clipFill = document.getElementById('play-countdown-fill');
+    const mysteryCard = document.getElementById('mystery-card');
+    if (timerEl) {
+      timerEl.textContent = formatTimer(this.lockInRemaining);
+      timerEl.classList.toggle('urgent', urgent);
+    }
+    if (clipFill) clipFill.style.width = '100%';
+    if (lockFill) {
+      lockFill.style.width = `${(progress * 100).toFixed(2)}%`;
+      lockFill.classList.toggle('urgent', urgent);
+    }
+    if (mysteryCard) {
+      mysteryCard.classList.toggle('urgent', urgent);
+    }
+
+    if (this.lockInRemaining <= 0) {
+      this.stopLockInTimer();
+      this.turnPhase = 'expired';
+      this.audio.playChime();
+      this.render();
+      return;
+    }
+
+    this.lockInRafId = requestAnimationFrame(() => this._tickLockIn());
+  }
+
   resetToHome() {
+    this.stopLockInTimer();
     this.audio.resetSource();
     this.audio.clearBuffers();
     this.currentTrack = null;
@@ -284,6 +407,7 @@ export class TriviaUI {
     this.isFetchingTrack = true;
     this.fetchError = null;
     this.currentTrack = null;
+    this.resetTurnTimer();
     this.audio.resetSource();
 
     this.state.currentTurn = {
@@ -326,6 +450,7 @@ export class TriviaUI {
 
       this.currentTrack = result.track;
       this.state.currentTurn.songId = result.track.song.id;
+      this.state.currentTurn.songDifficulty = result.track.song.difficulty || null;
       if (this.state.mode === 'race' && !this.state.currentTurn.bucketKey) {
         this.state.currentTurn.bucketKey = result.track.song.decade;
       }
@@ -652,6 +777,27 @@ export class TriviaUI {
           </div>
         ` : ''}
 
+        <!-- Difficulty Setting (Race & Sweep; Jeopardy maps 100–500 to levels 1–5) -->
+        ${mode === 'race' || mode === 'sweep' ? `
+          <div class="card">
+            <div class="section-header">
+              <h2 class="section-title">Difficulty</h2>
+              <span class="section-meta">${escapeHtml((DIFFICULTY_MODES.find((m) => m.id === (settings.difficultyMode || 'normal')) || DIFFICULTY_MODES[1]).short)}</span>
+            </div>
+            <div class="difficulty-grid">
+              ${DIFFICULTY_MODES.map((dm) => {
+                const active = (settings.difficultyMode || 'normal') === dm.id;
+                return `
+                  <button type="button" class="diff-option ${active ? 'active' : ''}" data-difficulty-mode="${dm.id}">
+                    <span class="diff-option-label">${escapeHtml(dm.label)}</span>
+                    <span class="diff-option-sub">${escapeHtml(dm.short)}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        ` : ''}
+
         <!-- Decades & Genres -->
         <div class="card">
           <div class="section-header">
@@ -672,6 +818,26 @@ export class TriviaUI {
             ${GENRES.map((g) => `
               <button type="button" class="toggle-chip accent ${settings.genres.includes(g) ? 'active' : ''}" data-toggle-genre="${escapeHtml(g)}">${escapeHtml(g)}</button>
             `).join('')}
+          </div>
+        </div>
+
+        <!-- Answer Lock-In Timer (All Modes) -->
+        <div class="card">
+          <div class="section-header">
+            <h2 class="section-title">Answer Lock-In Timer</h2>
+            <span class="section-meta">${settings.lockInSeconds > 0 ? `Total Turn: ${30 + settings.lockInSeconds}s` : '30s Clip Only'}</span>
+          </div>
+          <div class="chip-grid" style="margin-bottom:10px;">
+            ${LOCK_IN_PRESETS.map((sec) => `
+              <button type="button" class="toggle-chip accent ${settings.lockInSeconds === sec ? 'active' : ''}" data-lockin-preset="${sec}">
+                ${sec === 0 ? 'Off' : `${sec}s`}
+              </button>
+            `).join('')}
+          </div>
+          <div class="stepper">
+            <button type="button" class="stepper-btn" id="btn-lockin-minus" ${settings.lockInSeconds <= 0 ? 'disabled' : ''}>−</button>
+            <span class="stepper-val">${settings.lockInSeconds === 0 ? 'Off' : `${settings.lockInSeconds}s`}</span>
+            <button type="button" class="stepper-btn" id="btn-lockin-plus" ${settings.lockInSeconds >= 90 ? 'disabled' : ''}>+</button>
           </div>
         </div>
 
@@ -793,6 +959,13 @@ export class TriviaUI {
       this.persistAndRender();
     });
 
+    this.root.querySelectorAll('[data-difficulty-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.settings.difficultyMode = btn.getAttribute('data-difficulty-mode');
+        this.persistAndRender();
+      });
+    });
+
     this.root.querySelectorAll('[data-toggle-decade]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const d = btn.getAttribute('data-toggle-decade');
@@ -813,6 +986,21 @@ export class TriviaUI {
           : GENRES.filter((x) => x === g || list.includes(x));
         this.persistAndRender();
       });
+    });
+
+    this.root.querySelectorAll('[data-lockin-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.settings.lockInSeconds = Number(btn.getAttribute('data-lockin-preset'));
+        this.persistAndRender();
+      });
+    });
+    document.getElementById('btn-lockin-minus')?.addEventListener('click', () => {
+      this.state.settings.lockInSeconds = Math.max(0, this._getLockInSeconds() - 5);
+      this.persistAndRender();
+    });
+    document.getElementById('btn-lockin-plus')?.addEventListener('click', () => {
+      this.state.settings.lockInSeconds = Math.min(90, this._getLockInSeconds() + 5);
+      this.persistAndRender();
     });
 
     this.root.querySelectorAll('[data-year-tol]').forEach((btn) => {
@@ -852,8 +1040,19 @@ export class TriviaUI {
     }
   }
 
-  _renderTurnBanner(pillText) {
+  _renderTurnBanner(pillText, compact = false) {
     const team = this.getActiveTeam();
+    if (compact) {
+      return `
+        <div class="turn-banner compact">
+          <div class="turn-team">
+            <span class="turn-dot" style="background:${team.color}; color:${team.color};"></span>
+            <div class="turn-name">${escapeHtml(team.name)}</div>
+          </div>
+          <span class="turn-pill">${escapeHtml(pillText)}</span>
+        </div>
+      `;
+    }
     return `
       <div class="turn-banner">
         <div class="turn-team">
@@ -1048,6 +1247,11 @@ export class TriviaUI {
     const turn = this.state.currentTurn;
     const isPlaying = this.audio.isPlaying;
     const isReady = this.audio.isReady && !this.isFetchingTrack && !this.fetchError;
+    const lockSec = this._getLockInSeconds();
+    const totalTurnSec = 30 + lockSec;
+    const isLockIn = this.turnPhase === 'lockin';
+    const isExpired = this.turnPhase === 'expired';
+    const isUrgent = isLockIn && this.lockInRemaining <= 5;
 
     const pillText = turn.isFinalRound
       ? 'Final Round'
@@ -1057,39 +1261,98 @@ export class TriviaUI {
           ? `${turn.bucketKey}`
           : `Goal: ${this.state.settings.raceTarget} pts`;
 
+    const phasePrefix = lockSec > 0 ? 'Clip 1/2 • ' : '';
     const statusClass = this.isFetchingTrack
       ? ''
       : this.fetchError
         ? 'error'
-        : isPlaying
-          ? 'playing'
-          : isReady
-            ? 'ready'
-            : '';
+        : isExpired
+          ? 'expired'
+          : isLockIn
+            ? (isUrgent ? 'error' : 'lockin')
+            : isPlaying
+              ? 'playing'
+              : isReady
+                ? 'ready'
+                : '';
 
     const statusContent = this.isFetchingTrack
       ? `<span class="spinner"></span><span>Fetching 30s preview…</span>`
       : this.fetchError
         ? `<span>Preview unavailable</span>`
-        : isPlaying
-          ? `<span>Now Playing • Mystery Track</span>`
-          : isReady
-            ? `<span>Clip Ready • Tap Play</span>`
-            : `<span class="spinner"></span><span>Preparing audio…</span>`;
+        : isExpired
+          ? `<span>🔔 Time's Up • Answers Locked</span>`
+          : isLockIn
+            ? `<span>${this.lockInRunning ? 'Lock-In 2/2 • Writing Answers' : 'Lock-In 2/2 • Paused'}</span>`
+            : isPlaying
+              ? `<span>${phasePrefix}Now Playing</span>`
+              : isReady
+                ? `<span>${phasePrefix}Tap Play</span>`
+                : `<span class="spinner"></span><span>Preparing audio…</span>`;
+
+    const activeDiff = this.state.mode === 'jeopardy'
+      ? (turn.isFinalRound ? (turn.songDifficulty || null) : turn.difficulty)
+      : (turn.songDifficulty || this.currentTrack?.song?.difficulty || null);
+
+    const diffModeObj = DIFFICULTY_MODES.find((m) => m.id === (this.state.settings.difficultyMode || 'normal')) || DIFFICULTY_MODES[1];
+    const diffBadgeHtml = activeDiff
+      ? `<span class="diff-badge lvl-${activeDiff}">Lv ${activeDiff} • ${escapeHtml(DIFFICULTY_TIER_LABELS[activeDiff] || 'Hit')}</span>`
+      : (this.state.mode === 'race' || this.state.mode === 'sweep'
+          ? `<span class="diff-badge">${escapeHtml(diffModeObj.label)}</span>`
+          : '');
+
+    const displayedSeconds = isExpired
+      ? 0
+      : isLockIn
+        ? this.lockInRemaining
+        : (30 - (this.audio.audio?.currentTime || 0));
+
+    const clipPct = isLockIn || isExpired
+      ? 100
+      : Math.min(100, Math.max(0, ((this.audio.audio?.currentTime || 0) / 30) * 100));
+
+    const lockPct = isExpired
+      ? 100
+      : isLockIn && lockSec > 0
+        ? Math.min(100, Math.max(0, (1 - this.lockInRemaining / lockSec) * 100))
+        : 0;
+
+    const subTimerText = lockSec > 0
+      ? (isExpired
+          ? `Total ${totalTurnSec}s turn complete`
+          : isLockIn
+            ? `Total turn: ${totalTurnSec}s • Lock in now!`
+            : `Next: ${formatTimer(lockSec)} lock-in (${totalTurnSec}s total)`)
+      : '30s clip only (Lock-In timer off)';
+
+    const primaryBtnHtml = isLockIn
+      ? `<button id="btn-lockin-toggle" type="button" class="btn ${isUrgent ? 'btn-danger' : 'btn-gold'} play-primary-btn btn-full">
+          ${this.lockInRunning ? '<span>❚❚ PAUSE LOCK-IN</span>' : '<span>▶ RESUME LOCK-IN</span>'}
+        </button>`
+      : isExpired
+        ? `<button id="btn-play-pause" type="button" class="btn btn-secondary play-primary-btn btn-full" ${isReady ? '' : 'disabled'}>
+            <span>↺ REPLAY 30s CLIP</span>
+          </button>`
+        : `<button id="btn-play-pause" type="button" class="btn btn-accent play-primary-btn btn-full" ${isReady ? '' : 'disabled'}>
+            ${isPlaying ? '<span>❚❚ PAUSE CLIP</span>' : '<span>▶ PLAY 30s CLIP</span>'}
+          </button>`;
 
     // ZERO song metadata, title, artist, year, or album art is rendered here!
     this.root.innerHTML = `
-      <section class="screen">
-        ${this._renderTurnBanner(pillText)}
+      <section class="screen screen-play">
+        ${this._renderTurnBanner(pillText, true)}
 
         <div class="play-stage">
-          <div id="mystery-card" class="mystery-card">
-            <div id="play-status-pill" class="mystery-status-pill ${statusClass}">
-              ${statusContent}
+          <div id="mystery-card" class="mystery-card compact ${isUrgent ? 'urgent' : ''} ${isExpired ? 'expired' : ''}">
+            <div class="play-badge-row">
+              <div id="play-status-pill" class="mystery-status-pill ${statusClass}">
+                ${statusContent}
+              </div>
+              ${diffBadgeHtml}
             </div>
 
-            <div class="vinyl-wrap">
-              <div id="vinyl-disc" class="vinyl-disc ${isPlaying ? 'spinning' : ''}">
+            <div class="vinyl-wrap compact">
+              <div id="vinyl-disc" class="vinyl-disc compact ${isPlaying ? 'spinning' : ''}">
                 <div id="eq-bars" class="eq-bars ${isPlaying ? 'active' : ''}">
                   <span></span><span></span><span></span><span></span><span></span>
                 </div>
@@ -1097,34 +1360,46 @@ export class TriviaUI {
             </div>
 
             <div class="timer-block">
-              <div id="play-timer" class="timer-display">0:30</div>
-              <div class="countdown-track">
-                <div id="play-countdown-fill" class="countdown-fill"></div>
+              <div id="play-timer" class="timer-display ${isUrgent || isExpired ? 'urgent' : ''}">${formatTimer(displayedSeconds)}</div>
+              <div class="turn-phase-bars ${lockSec > 0 ? 'two-phase' : ''}">
+                <div class="countdown-track">
+                  <div id="play-countdown-fill" class="countdown-fill" style="width:${clipPct.toFixed(2)}%;"></div>
+                </div>
+                ${lockSec > 0 ? `
+                  <div class="countdown-track lockin-track">
+                    <div id="lockin-countdown-fill" class="countdown-fill lockin-fill ${isUrgent || isExpired ? 'urgent' : ''}" style="width:${lockPct.toFixed(2)}%;"></div>
+                  </div>
+                ` : ''}
               </div>
+              <div class="timer-phase-label">${escapeHtml(subTimerText)}</div>
             </div>
 
-            <p class="mystery-hint">
-              ${this.fetchError
-                ? escapeHtml(this.fetchError)
-                : 'Song title, artist, year & album art stay hidden until you reveal.'}
-            </p>
+            ${lockSec > 0 && !isLockIn && !isExpired && isReady ? `
+              <button id="btn-skip-to-lockin" type="button" class="mini-replay-btn" style="color:var(--gold);">
+                Skip to ${lockSec}s Lock-In →
+              </button>
+            ` : `
+              <p class="mystery-hint">
+                ${this.fetchError
+                  ? escapeHtml(this.fetchError)
+                  : 'Metadata & album art stay hidden until reveal.'}
+              </p>
+            `}
           </div>
 
           <div class="play-controls">
-            <button id="btn-play-pause" type="button" class="btn btn-accent play-primary-btn btn-full" ${isReady ? '' : 'disabled'}>
-              ${isPlaying ? '<span>❚❚ PAUSE CLIP</span>' : '<span>▶ PLAY 30s CLIP</span>'}
-            </button>
+            ${primaryBtnHtml}
 
             <div class="play-secondary-row">
               <button id="btn-replay-clip" type="button" class="btn btn-secondary" ${isReady ? '' : 'disabled'}>
-                ↺ REPLAY CLIP
+                ↺ REPLAY
               </button>
               <button id="btn-skip-song" type="button" class="btn btn-danger-outline" ${this.isFetchingTrack ? 'disabled' : ''}>
                 ⇄ SKIP / BAD LINK
               </button>
             </div>
 
-            <button id="btn-reveal-answer" type="button" class="btn btn-primary btn-lg btn-full" ${this.state.currentTurn.songId && !this.isFetchingTrack ? '' : 'disabled'}>
+            <button id="btn-reveal-answer" type="button" class="btn ${isExpired ? 'btn-gold' : 'btn-primary'} btn-lg btn-full reveal-save-btn ${isExpired ? 'pulse-cta' : ''}" ${this.state.currentTurn.songId && !this.isFetchingTrack ? '' : 'disabled'}>
               REVEAL ANSWER
             </button>
           </div>
@@ -1134,6 +1409,12 @@ export class TriviaUI {
 
     // Strictly synchronous audio.play() inside user click handlers for iOS Safari / Android Chrome!
     document.getElementById('btn-play-pause')?.addEventListener('click', () => {
+      if (isExpired) {
+        this.resetTurnTimer();
+        this.render();
+        this.audio.replay();
+        return;
+      }
       if (this.audio.isPlaying) {
         this.audio.pause();
       } else {
@@ -1141,15 +1422,33 @@ export class TriviaUI {
       }
     });
 
+    document.getElementById('btn-lockin-toggle')?.addEventListener('click', () => {
+      if (this.lockInRunning) {
+        this.pauseLockIn();
+      } else {
+        this.resumeLockIn();
+      }
+    });
+
+    document.getElementById('btn-skip-to-lockin')?.addEventListener('click', () => {
+      this.audio.unlockChimeContext();
+      this.audio.stop();
+      this.startLockInPhase(lockSec);
+    });
+
     document.getElementById('btn-replay-clip')?.addEventListener('click', () => {
+      this.resetTurnTimer();
+      this.render();
       this.audio.replay();
     });
 
     document.getElementById('btn-skip-song')?.addEventListener('click', () => {
+      this.stopLockInTimer();
       this.skipCurrentSong();
     });
 
     document.getElementById('btn-reveal-answer')?.addEventListener('click', () => {
+      this.stopLockInTimer();
       this.audio.stop();
       const card = document.getElementById('mystery-card');
       const goReveal = () => {
@@ -1174,10 +1473,10 @@ export class TriviaUI {
     return (draft.artist ? 1 : 0) + (draft.year ? 1 : 0) + (draft.song ? 1 : 0);
   }
 
-  _renderRevealCardMarkup(song, artworkUrl) {
+  _renderRevealCardMarkup(song, artworkUrl, compact = false) {
     const tol = getYearToleranceRange(song.year, this.state.settings.yearTolerance);
     return `
-      <div class="reveal-card">
+      <div class="reveal-card${compact ? ' compact' : ''}">
         <div class="reveal-hero">
           <img
             src="${escapeHtml(artworkUrl || ARTWORK_FALLBACK)}"
@@ -1192,6 +1491,7 @@ export class TriviaUI {
               <span class="year-badge">${song.year}</span>
               <span class="meta-chip">${escapeHtml(song.decade)}</span>
               <span class="meta-chip">${escapeHtml(song.genre)}</span>
+              ${song.difficulty ? `<span class="meta-chip diff-chip lvl-${song.difficulty}">Lv ${song.difficulty}</span>` : ''}
             </div>
           </div>
         </div>
@@ -1221,7 +1521,7 @@ export class TriviaUI {
     const pillText = isJeopardy
       ? `${turn.category} • ${turn.tileValue}`
       : this.state.mode === 'sweep'
-        ? `Bucket: ${turn.bucketKey}`
+        ? `${turn.bucketKey}`
         : `Goal: ${this.state.settings.raceTarget} pts`;
 
     const scoringHtml = isJeopardy
@@ -1229,9 +1529,9 @@ export class TriviaUI {
       : this._renderStandardScoringHtml(turn, activeTeam);
 
     this.root.innerHTML = `
-      <section class="screen">
-        ${this._renderTurnBanner(pillText)}
-        ${this._renderRevealCardMarkup(song, this.currentTrack?.artworkUrl)}
+      <section class="screen screen-reveal">
+        ${this._renderTurnBanner(pillText, true)}
+        ${this._renderRevealCardMarkup(song, this.currentTrack?.artworkUrl, true)}
         ${scoringHtml}
       </section>
     `;
@@ -1253,47 +1553,40 @@ export class TriviaUI {
     const allCorrect = !d.useManual && d.artist && d.year && d.song;
     const points = this._computeDraftPoints(d);
     const sweepPreview = this.state.mode === 'sweep'
-      ? `${activeTeam.buckets[turn.bucketKey] || 0}/${this.state.settings.sweepTarget} → ${Math.max(0, (activeTeam.buckets[turn.bucketKey] || 0) + points)}/${this.state.settings.sweepTarget}`
+      ? `${turn.bucketKey}: ${activeTeam.buckets[turn.bucketKey] || 0}/${this.state.settings.sweepTarget} → ${Math.max(0, (activeTeam.buckets[turn.bucketKey] || 0) + points)}/${this.state.settings.sweepTarget}`
       : `${activeTeam.score} → ${activeTeam.score + points} pts`;
+    const ptsLabel = points > 0 ? `+${points}` : String(points);
 
     return `
-      <div class="card">
-        <div class="section-header">
-          <h3 class="section-title">Quick Score Toggles</h3>
-          <span class="section-meta">${escapeHtml(activeTeam.name)}</span>
+      <div class="card scoring-card compact">
+        <div class="section-header" style="margin-bottom:6px;">
+          <h3 class="section-title">Score • ${escapeHtml(activeTeam.name)}</h3>
+          <span class="section-meta">${escapeHtml(sweepPreview)}</span>
         </div>
-        <div class="scoring-grid" style="margin-bottom:14px;">
+        <div class="scoring-grid compact">
           <button type="button" class="score-toggle ${!d.useManual && d.artist ? 'active' : ''}" data-score-toggle="artist">+1 Artist</button>
           <button type="button" class="score-toggle ${!d.useManual && d.year ? 'active' : ''}" data-score-toggle="year">+1 Year</button>
           <button type="button" class="score-toggle ${!d.useManual && d.song ? 'active' : ''}" data-score-toggle="song">+1 Song</button>
           <button type="button" class="score-toggle all-correct ${allCorrect ? 'active' : ''}" data-score-all="true">+3 All Correct</button>
         </div>
 
-        <div class="section-header">
-          <h3 class="section-title">Direct Points Override</h3>
-        </div>
-        <div class="manual-row">
-          ${[0, 1, 2, 3].map((val) => `
-            <button type="button" class="quick-num-btn ${points === val ? 'active' : ''}" data-manual-quick="${val}">${val}</button>
-          `).join('')}
-        </div>
-        <div class="manual-input-wrap">
-          <button type="button" class="stepper-btn" id="btn-pts-minus">−</button>
-          <input id="input-manual-pts" class="manual-number" type="number" inputmode="numeric" value="${points}" aria-label="Custom points" />
-          <button type="button" class="stepper-btn" id="btn-pts-plus">+</button>
+        <div class="manual-unified-row">
+          <div class="manual-quick-group">
+            ${[0, 1, 2, 3].map((val) => `
+              <button type="button" class="quick-num-btn ${points === val ? 'active' : ''}" data-manual-quick="${val}">${val}</button>
+            `).join('')}
+          </div>
+          <span class="manual-divider" aria-hidden="true"></span>
+          <div class="manual-stepper-group">
+            <button type="button" class="stepper-btn compact" id="btn-pts-minus" aria-label="Subtract point">−</button>
+            <input id="input-manual-pts" class="manual-number compact" type="number" inputmode="numeric" value="${points}" aria-label="Custom points" />
+            <button type="button" class="stepper-btn compact" id="btn-pts-plus" aria-label="Add point">+</button>
+          </div>
         </div>
       </div>
 
-      <div class="award-summary">
-        <div>
-          <div>Awarding to ${escapeHtml(activeTeam.name)}</div>
-          <div style="font-size:0.8rem; color:var(--text-muted); font-weight:600;">${escapeHtml(sweepPreview)}</div>
-        </div>
-        <span class="award-points">${points >= 0 ? '+' : ''}${points}</span>
-      </div>
-
-      <button id="btn-save-next" type="button" class="btn btn-primary btn-lg btn-full">
-        Save &amp; Next Turn
+      <button id="btn-save-next" type="button" class="btn btn-primary btn-lg btn-full reveal-save-btn">
+        Save ${ptsLabel} &amp; Next Turn
       </button>
     `;
   }
@@ -1411,37 +1704,39 @@ export class TriviaUI {
     const summaryEntries = Object.entries(adjustments);
 
     return `
-      <div class="card">
-        <div class="section-header">
-          <h3 class="section-title">Award Tile (${val} pts)</h3>
+      <div class="card scoring-card compact">
+        <div class="section-header" style="margin-bottom:6px;">
+          <h3 class="section-title">Award Tile (${val})</h3>
           <span class="section-meta">${escapeHtml(turn.category)}</span>
         </div>
 
-        <div class="jeop-outcome-grid">
-          <button type="button" class="jeop-btn correct ${d.jeopardyOutcome === 'correct' ? 'active' : ''}" data-jeop-outcome="correct">
+        <div class="jeop-outcome-grid compact">
+          <button type="button" class="jeop-btn compact correct ${d.jeopardyOutcome === 'correct' ? 'active' : ''}" data-jeop-outcome="correct">
             <span>✓ ${escapeHtml(activeTeam.name)} Correct</span>
             <span>+${val}</span>
           </button>
-          <button type="button" class="jeop-btn miss-zero ${d.jeopardyOutcome === 'miss-zero' ? 'active' : ''}" data-jeop-outcome="miss-zero">
-            <span>✗ ${escapeHtml(activeTeam.name)} Missed (No Penalty)</span>
-            <span>0</span>
-          </button>
-          <button type="button" class="jeop-btn miss-deduct ${d.jeopardyOutcome === 'miss-deduct' ? 'active' : ''}" data-jeop-outcome="miss-deduct">
-            <span>✗ ${escapeHtml(activeTeam.name)} Missed (Deduct)</span>
-            <span>−${val}</span>
-          </button>
+          <div class="jeop-miss-row">
+            <button type="button" class="jeop-btn compact miss-zero ${d.jeopardyOutcome === 'miss-zero' ? 'active' : ''}" data-jeop-outcome="miss-zero">
+              <span>✗ Missed (0)</span>
+            </button>
+            <button type="button" class="jeop-btn compact miss-deduct ${d.jeopardyOutcome === 'miss-deduct' ? 'active' : ''}" data-jeop-outcome="miss-deduct">
+              <span>✗ Missed (−${val})</span>
+            </button>
+          </div>
         </div>
 
         ${showSteal ? `
-          <div class="steal-panel">
-            <div class="section-title" style="color:var(--accent);">Did another team steal it?</div>
-            ${otherTeams.map((t) => `
-              <button type="button" class="jeop-btn steal ${d.stealTeamId === t.id ? 'active' : ''}" data-jeop-steal="${escapeHtml(t.id)}">
-                <span>⚡ Steal: ${escapeHtml(t.name)}</span>
-                <span>+${val}</span>
-              </button>
-            `).join('')}
-            <button type="button" class="jeop-btn ${d.stealTeamId === 'none' ? 'active miss-zero' : ''}" data-jeop-steal="none">
+          <div class="steal-panel compact">
+            <div class="section-title" style="color:var(--accent); font-size:0.74rem;">Steal?</div>
+            <div class="steal-team-grid">
+              ${otherTeams.map((t) => `
+                <button type="button" class="jeop-btn compact steal ${d.stealTeamId === t.id ? 'active' : ''}" data-jeop-steal="${escapeHtml(t.id)}">
+                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">⚡ ${escapeHtml(t.name)}</span>
+                  <span>+${val}</span>
+                </button>
+              `).join('')}
+            </div>
+            <button type="button" class="jeop-btn compact ${d.stealTeamId === 'none' ? 'active miss-zero' : ''}" data-jeop-steal="none">
               <span>No One Got It (Dead Tile)</span>
               <span>0</span>
             </button>
@@ -1449,7 +1744,7 @@ export class TriviaUI {
         ` : ''}
 
         ${summaryEntries.length > 0 ? `
-          <div class="delta-pills" style="margin-top:12px;">
+          <div class="delta-pills">
             ${summaryEntries.map(([teamId, delta]) => {
               const t = this.state.teams.find((x) => x.id === teamId);
               return `<span class="delta-pill ${delta >= 0 ? 'pos' : 'neg'}">${escapeHtml(t?.name || 'Team')} ${delta >= 0 ? '+' : ''}${delta}</span>`;
@@ -1458,7 +1753,7 @@ export class TriviaUI {
         ` : ''}
       </div>
 
-      <button id="btn-jeop-save" type="button" class="btn btn-gold btn-lg btn-full" ${readyToSave ? '' : 'disabled'}>
+      <button id="btn-jeop-save" type="button" class="btn btn-gold btn-lg btn-full reveal-save-btn" ${readyToSave ? '' : 'disabled'}>
         Save &amp; Back to Board
       </button>
     `;
@@ -1592,18 +1887,18 @@ export class TriviaUI {
     const allMarked = this.state.teams.every((t) => Boolean(this.state.finalRound.results[t.id]));
 
     this.root.innerHTML = `
-      <section class="screen">
-        ${this._renderRevealCardMarkup(song, this.currentTrack?.artworkUrl)}
+      <section class="screen screen-final-reveal">
+        ${this._renderRevealCardMarkup(song, this.currentTrack?.artworkUrl, true)}
 
-        <div class="card" style="display:flex; flex-direction:column; gap:10px;">
-          <div class="section-header" style="margin-bottom:2px;">
+        <div class="card final-results-card" style="display:flex; flex-direction:column; gap:8px;">
+          <div class="section-header" style="margin-bottom:0;">
             <h3 class="section-title">Final Round Results</h3>
           </div>
           ${this.state.teams.map((t) => {
             const wager = this.state.finalRound.wagers[t.id] || 0;
             const res = this.state.finalRound.results[t.id];
             return `
-              <div class="final-result-row">
+              <div class="final-result-row" style="padding:8px 10px; gap:6px;">
                 <div class="wager-top">
                   <div style="display:flex; align-items:center; gap:8px;">
                     <span class="team-swatch" style="background:${t.color};"></span>
@@ -1612,10 +1907,10 @@ export class TriviaUI {
                   <span class="section-meta">Wager: ${wager}</span>
                 </div>
                 <div class="final-btn-pair">
-                  <button type="button" class="jeop-btn correct ${res === 'correct' ? 'active' : ''}" data-final-res="${escapeHtml(t.id)}:correct">
+                  <button type="button" class="jeop-btn compact correct ${res === 'correct' ? 'active' : ''}" data-final-res="${escapeHtml(t.id)}:correct">
                     <span>✓ Correct</span><span>+${wager}</span>
                   </button>
-                  <button type="button" class="jeop-btn miss-deduct ${res === 'wrong' ? 'active' : ''}" data-final-res="${escapeHtml(t.id)}:wrong">
+                  <button type="button" class="jeop-btn compact miss-deduct ${res === 'wrong' ? 'active' : ''}" data-final-res="${escapeHtml(t.id)}:wrong">
                     <span>✗ Wrong</span><span>−${wager}</span>
                   </button>
                 </div>
@@ -1624,7 +1919,7 @@ export class TriviaUI {
           }).join('')}
         </div>
 
-        <button id="btn-final-finish" type="button" class="btn btn-gold btn-lg btn-full" ${allMarked ? '' : 'disabled'}>
+        <button id="btn-final-finish" type="button" class="btn btn-gold btn-lg btn-full reveal-save-btn" ${allMarked ? '' : 'disabled'}>
           Crown the Winner
         </button>
       </section>

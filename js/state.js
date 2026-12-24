@@ -10,8 +10,31 @@ export const JEOPARDY_CATEGORIES = [
   'One-Hit Wonders',
   'Classic 70s Rock',
   '2000s Bangers',
-  'Pop Throwbacks'
+  'Pop Throwbacks',
+  'Hip-Hop & R&B Classics',
+  'Country Gold',
+  '60s Legends',
+  '2010s & 2020s Hits',
+  '80s Rock & New Wave',
+  'Soul, Funk & Disco'
 ];
+
+export const LOCK_IN_PRESETS = [0, 15, 30, 45, 60];
+
+export const DIFFICULTY_MODES = [
+  { id: 'easy', label: 'Easy', short: 'Levels 1–2', levels: [1, 2] },
+  { id: 'normal', label: 'Normal / Mixed', short: 'Levels 1–4', levels: [1, 2, 3, 4] },
+  { id: 'hard', label: 'Hard', short: 'Levels 3–5', levels: [3, 4, 5] },
+  { id: 'chaos', label: 'All / Chaos', short: 'Levels 1–5', levels: [1, 2, 3, 4, 5] }
+];
+
+export const DIFFICULTY_TIER_LABELS = {
+  1: 'Megahit',
+  2: 'Mainstream',
+  3: 'Solid Hit',
+  4: 'Tough Cut',
+  5: 'Deep Cut'
+};
 
 export const TEAM_COLORS = [
   '#7c5cff', // Violet
@@ -41,6 +64,7 @@ export function createEmptyTurn() {
     tileRow: null,
     tileValue: null,
     difficulty: null,
+    songDifficulty: null,
     songId: null,
     isFinalRound: false,
     revealed: false,
@@ -70,7 +94,9 @@ export function createInitialState() {
       sweepBy: 'decades',
       jeopardyCategories: JEOPARDY_CATEGORIES.slice(0, 4),
       jeopardyFinalRound: true,
-      yearTolerance: 1
+      yearTolerance: 1,
+      difficultyMode: 'normal',
+      lockInSeconds: 30
     },
     teams: [makeTeam(0, 'Team 1'), makeTeam(1, 'Team 2')],
     activeTeamIndex: 0,
@@ -149,7 +175,10 @@ export function loadState() {
       ...parsed,
       settings: {
         ...base.settings,
-        ...(parsed.settings || {})
+        ...(parsed.settings || {}),
+        lockInSeconds: (parsed.settings && typeof parsed.settings.lockInSeconds === 'number' && Number.isFinite(parsed.settings.lockInSeconds))
+          ? Math.max(0, Math.min(90, Math.round(parsed.settings.lockInSeconds)))
+          : base.settings.lockInSeconds
       },
       currentTurn: {
         ...createEmptyTurn(),

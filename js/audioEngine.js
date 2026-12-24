@@ -23,6 +23,7 @@ export class AudioEngine {
     this.isReady = false;
     this.currentPreviewUrl = null;
     this.rafId = null;
+    this.chimeCtx = null;
 
     this._bindAudioEvents();
   }
@@ -48,7 +49,8 @@ export class AudioEngine {
       this._stopTimerLoop();
       this.audio.currentTime = 0;
       this._emitState();
-      this._emitTime(CLIP_DURATION);
+      this._emitTime(0);
+      this.callbacks.onClipEnded?.();
     });
 
     this.audio.addEventListener('error', () => {
@@ -97,6 +99,7 @@ export class AudioEngine {
         this._emitTime(0);
         this.isPlaying = false;
         this._emitState();
+        this.callbacks.onClipEnded?.();
         return;
       }
       this._emitTime();
@@ -325,10 +328,67 @@ export class AudioEngine {
   }
 
   /**
+   * Unlock Web Audio API context synchronously inside a user tap handler
+   * so the Lock-In time's-up chime can play cleanly on iOS Safari / Android Chrome.
+   */
+  unlockChimeContext() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.chimeCtx) {
+        this.chimeCtx = new AudioCtx();
+      }
+      if (this.chimeCtx.state === 'suspended') {
+        this.chimeCtx.resume().catch(() => {});
+      }
+    } catch {
+      // ignore unsupported Web Audio environments
+    }
+  }
+
+  /**
+   * Play a crisp two-tone game-show bell when the Lock-In timer expires.
+   */
+  playChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.chimeCtx) {
+        this.chimeCtx = new AudioCtx();
+      }
+      const ctx = this.chimeCtx;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const notes = [
+        { freq: 880, start: 0, dur: 0.16, gain: 0.2 },
+        { freq: 1174.66, start: 0.15, dur: 0.28, gain: 0.24 }
+      ];
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(n.freq, now + n.start);
+        gain.gain.setValueAtTime(0.0001, now + n.start);
+        gain.gain.exponentialRampToValueAtTime(n.gain, now + n.start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.start);
+        osc.stop(now + n.start + n.dur + 0.02);
+      }
+    } catch {
+      // fail silently if audio context unavailable
+    }
+  }
+
+  /**
    * MUST be called synchronously inside a user tap/click handler for iOS Safari / Android Chrome.
    */
   play() {
     if (!this.audio || !this.currentPreviewUrl || !this.isReady) return null;
+    this.unlockChimeContext();
     if (this.audio.currentTime >= CLIP_DURATION) {
       this.audio.currentTime = 0;
     }
