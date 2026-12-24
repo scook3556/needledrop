@@ -1,4 +1,10 @@
-import { loadState, createInitialState, saveState } from './state.js';
+import {
+  loadState,
+  createInitialState,
+  saveState,
+  loadGlobalPlayedIds,
+  saveGlobalPlayedIds
+} from './state.js';
 import { AudioEngine } from './audioEngine.js';
 import { TriviaUI } from './ui.js';
 
@@ -47,10 +53,18 @@ async function bootstrap() {
   const saved = loadState();
   const state = saved || createInitialState();
 
+  // Load persistent cross-game played history and prune any IDs removed from songs.json
+  const validIds = new Set(allSongs.map((s) => s.id));
+  const rawGlobal = loadGlobalPlayedIds();
+  const globalPlayedIds = rawGlobal.filter((id) => validIds.has(id));
+  if (globalPlayedIds.length !== rawGlobal.length) {
+    saveGlobalPlayedIds(globalPlayedIds);
+  }
+
   // If restored directly into Play or Reveal, re-hydrate the audio preview cleanly
   const audioEl = document.getElementById('audio-player');
   const audioEngine = new AudioEngine(audioEl);
-  const ui = new TriviaUI({ state, allSongs, audioEngine });
+  const ui = new TriviaUI({ state, allSongs, audioEngine, globalPlayedIds });
 
   saveState(state);
   ui.render();

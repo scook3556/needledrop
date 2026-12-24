@@ -2137,6 +2137,37 @@ button:disabled {
   margin-top: 0;
 }
 
+/* Global Played History Card */
+.history-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.history-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.history-meta strong {
+  color: var(--text);
+  font-weight: 800;
+}
+
+.history-reset-btn {
+  min-height: 44px;
+  font-size: 0.88rem;
+  padding: 8px 12px;
+}
+
 /* Compact Jeopardy Scoring */
 .jeop-outcome-grid.compact {
   gap: 5px;

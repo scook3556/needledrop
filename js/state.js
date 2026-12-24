@@ -1,4 +1,5 @@
 export const STORAGE_KEY = 'needledrop_state_v1';
+export const GLOBAL_PLAYED_KEY = 'needledrop_global_played_v1';
 
 export const DECADES = ['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'];
 
@@ -213,4 +214,60 @@ export function clearSavedState() {
   } catch (err) {
     console.warn('Unable to clear localStorage:', err);
   }
+}
+
+export function loadGlobalPlayedIds() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(GLOBAL_PLAYED_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(new Set(parsed.filter((id) => typeof id === 'string' && id.length > 0)));
+  } catch (err) {
+    console.warn('Failed to load global played IDs:', err);
+    return [];
+  }
+}
+
+export function saveGlobalPlayedIds(ids) {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const deduped = Array.from(new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id.length > 0)));
+    localStorage.setItem(GLOBAL_PLAYED_KEY, JSON.stringify(deduped));
+    return deduped;
+  } catch (err) {
+    console.warn('Failed to save global played IDs:', err);
+    return [];
+  }
+}
+
+export function addGlobalPlayedId(songId) {
+  if (!songId || typeof songId !== 'string') return loadGlobalPlayedIds();
+  const current = loadGlobalPlayedIds();
+  if (!current.includes(songId)) {
+    current.push(songId);
+    saveGlobalPlayedIds(current);
+  }
+  return current;
+}
+
+export function removeGlobalPlayedIds(idsToRemove) {
+  const removeSet = idsToRemove instanceof Set ? idsToRemove : new Set(idsToRemove || []);
+  const current = loadGlobalPlayedIds();
+  const next = current.filter((id) => !removeSet.has(id));
+  if (next.length !== current.length) {
+    saveGlobalPlayedIds(next);
+  }
+  return next;
+}
+
+export function clearGlobalPlayedIds() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    localStorage.removeItem(GLOBAL_PLAYED_KEY);
+  } catch (err) {
+    console.warn('Failed to clear global played IDs:', err);
+  }
+  return [];
 }

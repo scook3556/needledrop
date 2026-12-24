@@ -1,4 +1,10 @@
-import { createEmptyTurn, DIFFICULTY_MODES } from './state.js';
+import {
+  createEmptyTurn,
+  DIFFICULTY_MODES,
+  loadGlobalPlayedIds,
+  addGlobalPlayedId,
+  removeGlobalPlayedIds
+} from './state.js';
 
 export const JEOPARDY_VALUES = [100, 200, 300, 400, 500];
 
@@ -30,11 +36,19 @@ function pickBalancedFromPool(pool, difficultyMode = 'normal') {
 }
 
 /**
- * Pick a random element from an array, or null if empty.
+ * Pick a random element from an array using Web Crypto when available.
  */
 function pickRandom(items) {
   if (!items || items.length === 0) return null;
-  const idx = Math.floor(Math.random() * items.length);
+  if (items.length === 1) return items[0];
+  let idx;
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(arr);
+    idx = arr[0] % items.length;
+  } else {
+    idx = Math.floor(Math.random() * items.length);
+  }
   return items[idx];
 }
 
@@ -119,67 +133,122 @@ export function getMatchingSongs(
 }
 
 /**
- * Select one song for a turn or buffer bucket.
+ * Select one song for a turn or buffer bucket, honoring cross-game globalPlayedIds.
+ * Recycles ONLY the specific filtered bucket when 100% of its matching tracks have been played.
  */
-export function pickSongForBucket(allSongs, state, bucketKey = null, { category = null, difficulty = null, extraExcludeIds = null } = {}) {
-  const exclude = new Set([
-    ...(state.playedSongIds || []),
-    ...(state.skippedSongIds || [])
-  ]);
+export function pickSongForBucket(
+  allSongs,
+  state,
+  bucketKey = null,
+  {
+    category = null,
+    difficulty = null,
+    extraExcludeIds = null,
+    globalPlayedIds = null,
+    onBucketRecycled = null
+  } = {}
+) {
+  const skippedAndExtra = new Set(state.skippedSongIds || []);
   if (extraExcludeIds) {
-    for (const id of extraExcludeIds) exclude.add(id);
+    for (const id of extraExcludeIds) skippedAndExtra.add(id);
   }
+
+  const inGameExclude = new Set([...(state.playedSongIds || []), ...skippedAndExtra]);
+  const globalList = Array.isArray(globalPlayedIds) ? globalPlayedIds : loadGlobalPlayedIds();
+  const fullExclude = new Set([...inGameExclude, ...globalList]);
 
   const difficultyMode = state.settings?.difficultyMode || 'normal';
   const allowedDifficulties = getAllowedDifficulties(difficultyMode);
 
-  if (state.mode === 'jeopardy' && category) {
-    const catPool = getMatchingSongs(allSongs, { category, difficulty, excludeIds: exclude });
-    return pickRandom(catPool);
-  }
+  const findPool = (exclude) => {
+    if (state.mode === 'jeopardy' && category) {
+      return {
+        pool: getMatchingSongs(allSongs, { category, difficulty, excludeIds: exclude }),
+        balanced: false,
+        recycleLabel: category
+      };
+    }
 
-  if (state.mode === 'sweep' && bucketKey) {
-    const isDecade = state.settings.sweepBy === 'decades';
-    const strictPool = getMatchingSongs(allSongs, {
+    if (state.mode === 'sweep' && bucketKey) {
+      const isDecade = state.settings.sweepBy === 'decades';
+      const strictPool = getMatchingSongs(allSongs, {
+        decades: state.settings.decades,
+        genres: state.settings.genres,
+        decade: isDecade ? bucketKey : null,
+        genre: isDecade ? null : bucketKey,
+        allowedDifficulties,
+        excludeIds: exclude
+      });
+      if (strictPool.length > 0) {
+        return { pool: strictPool, balanced: true, recycleLabel: bucketKey };
+      }
+
+      // Fallback: relax the secondary filter so a bucket doesn't dead-end early
+      const relaxedPool = getMatchingSongs(allSongs, {
+        decade: isDecade ? bucketKey : null,
+        genre: isDecade ? null : bucketKey,
+        allowedDifficulties,
+        excludeIds: exclude
+      });
+      return { pool: relaxedPool, balanced: true, recycleLabel: bucketKey };
+    }
+
+    // Race mode (or Jeopardy Final Round)
+    if (state.mode === 'race' && bucketKey && state.settings.decades.includes(bucketKey)) {
+      const decPool = getMatchingSongs(allSongs, {
+        decade: bucketKey,
+        genres: state.settings.genres,
+        allowedDifficulties,
+        excludeIds: exclude
+      });
+      if (decPool.length > 0) {
+        return { pool: decPool, balanced: true, recycleLabel: bucketKey };
+      }
+    }
+
+    const anyPool = getMatchingSongs(allSongs, {
       decades: state.settings.decades,
       genres: state.settings.genres,
-      decade: isDecade ? bucketKey : null,
-      genre: isDecade ? null : bucketKey,
-      allowedDifficulties,
+      allowedDifficulties: state.mode === 'jeopardy' ? null : allowedDifficulties,
       excludeIds: exclude
     });
-    if (strictPool.length > 0) return pickBalancedFromPool(strictPool, difficultyMode);
+    return {
+      pool: anyPool,
+      balanced: state.mode !== 'jeopardy',
+      recycleLabel: state.mode === 'jeopardy' ? 'Final Round' : 'Race Pool'
+    };
+  };
 
-    // Fallback: relax the secondary filter so a bucket doesn't dead-end early
-    const relaxedPool = getMatchingSongs(allSongs, {
-      decade: isDecade ? bucketKey : null,
-      genre: isDecade ? null : bucketKey,
-      allowedDifficulties,
-      excludeIds: exclude
-    });
-    return pickBalancedFromPool(relaxedPool, difficultyMode);
+  // Pass 1: exclude both current-game AND cross-game played songs
+  const first = findPool(fullExclude);
+  if (first.pool.length > 0) {
+    return first.balanced
+      ? pickBalancedFromPool(first.pool, difficultyMode)
+      : pickRandom(first.pool);
   }
 
-  // Race mode (or Jeopardy Final Round)
-  if (state.mode === 'race' && bucketKey && state.settings.decades.includes(bucketKey)) {
-    const decPool = getMatchingSongs(allSongs, {
-      decade: bucketKey,
-      genres: state.settings.genres,
-      allowedDifficulties,
-      excludeIds: exclude
-    });
-    if (decPool.length > 0) return pickBalancedFromPool(decPool, difficultyMode);
+  // Pass 2: 100% of matching tracks in this bucket have been played across games — recycle this bucket only!
+  let recycled = findPool(inGameExclude);
+  if (recycled.pool.length === 0) {
+    recycled = findPool(skippedAndExtra);
+  }
+  if (recycled.pool.length === 0) {
+    return null;
   }
 
-  const anyPool = getMatchingSongs(allSongs, {
-    decades: state.settings.decades,
-    genres: state.settings.genres,
-    allowedDifficulties: state.mode === 'jeopardy' ? null : allowedDifficulties,
-    excludeIds: exclude
-  });
-  return state.mode === 'jeopardy'
-    ? pickRandom(anyPool)
-    : pickBalancedFromPool(anyPool, difficultyMode);
+  const recycledIds = new Set(recycled.pool.map((s) => s.id));
+  if (Array.isArray(globalPlayedIds)) {
+    const filtered = globalPlayedIds.filter((id) => !recycledIds.has(id));
+    globalPlayedIds.splice(0, globalPlayedIds.length, ...filtered);
+  }
+  removeGlobalPlayedIds(recycledIds);
+
+  const label = category || bucketKey || recycled.recycleLabel || 'this category';
+  onBucketRecycled?.(label);
+
+  return recycled.balanced
+    ? pickBalancedFromPool(recycled.pool, difficultyMode)
+    : pickRandom(recycled.pool);
 }
 
 /**
@@ -242,13 +311,17 @@ export function getRemainingJeopardyTiles(board) {
 }
 
 /**
- * Helper to record a song ID as played (no repeats in the same game).
+ * Helper to record a song ID as played (in-game + persistent cross-game history).
  */
-export function markSongPlayed(state, songId) {
+export function markSongPlayed(state, songId, globalPlayedIds = null) {
   if (!songId) return;
   if (!state.playedSongIds.includes(songId)) {
     state.playedSongIds.push(songId);
   }
+  if (Array.isArray(globalPlayedIds) && !globalPlayedIds.includes(songId)) {
+    globalPlayedIds.push(songId);
+  }
+  addGlobalPlayedId(songId);
 }
 
 /**
@@ -272,13 +345,13 @@ export function advanceTurn(state) {
 /**
  * Apply points for Race Mode, mark song played, check victory.
  */
-export function applyRaceScore(state, points) {
+export function applyRaceScore(state, points, globalPlayedIds = null) {
   const team = state.teams[state.activeTeamIndex];
   if (!team) return { won: false, winners: [] };
 
   const numericPoints = Number.isFinite(Number(points)) ? Math.round(Number(points)) : 0;
   team.score += numericPoints;
-  markSongPlayed(state, state.currentTurn.songId);
+  markSongPlayed(state, state.currentTurn.songId, globalPlayedIds);
 
   const won = team.score >= state.settings.raceTarget;
   if (won) {
@@ -295,7 +368,7 @@ export function applyRaceScore(state, points) {
 /**
  * Apply points for Sweep Mode to active team's total and specific bucket, check victory.
  */
-export function applySweepScore(state, bucketKey, points) {
+export function applySweepScore(state, bucketKey, points, globalPlayedIds = null) {
   const team = state.teams[state.activeTeamIndex];
   if (!team) return { won: false, winners: [] };
 
@@ -306,7 +379,7 @@ export function applySweepScore(state, bucketKey, points) {
 
   team.buckets[bucketKey] = nextBucket;
   team.score += numericPoints;
-  markSongPlayed(state, state.currentTurn.songId);
+  markSongPlayed(state, state.currentTurn.songId, globalPlayedIds);
 
   const activeBuckets = getActiveBuckets(state);
   const won = activeBuckets.length > 0 && activeBuckets.every((b) => (team.buckets[b] || 0) >= target);
@@ -325,7 +398,7 @@ export function applySweepScore(state, bucketKey, points) {
 /**
  * Apply Jeopardy tile scoring (supports active team award, miss deduction, and Steal).
  */
-export function applyJeopardyScore(state, { tileCol, tileRow, adjustments = {}, winnerTeamId = null }) {
+export function applyJeopardyScore(state, { tileCol, tileRow, adjustments = {}, winnerTeamId = null }, globalPlayedIds = null) {
   for (const team of state.teams) {
     const delta = Number(adjustments[team.id] || 0);
     if (Number.isFinite(delta) && delta !== 0) {
@@ -343,7 +416,7 @@ export function applyJeopardyScore(state, { tileCol, tileRow, adjustments = {}, 
     col.tiles[tileRow].songId = state.currentTurn.songId || null;
   }
 
-  markSongPlayed(state, state.currentTurn.songId);
+  markSongPlayed(state, state.currentTurn.songId, globalPlayedIds);
 
   if (winnerTeamId) {
     const winnerIdx = state.teams.findIndex((t) => t.id === winnerTeamId);
@@ -371,7 +444,7 @@ export function getMaxFinalWager(team) {
 /**
  * Apply Final Jeopardy wagers and determine winning team(s).
  */
-export function applyFinalJeopardyScores(state, wagers = {}, results = {}) {
+export function applyFinalJeopardyScores(state, wagers = {}, results = {}, globalPlayedIds = null) {
   for (const team of state.teams) {
     const maxWager = getMaxFinalWager(team);
     const raw = Number(wagers[team.id] ?? 0);
@@ -384,7 +457,7 @@ export function applyFinalJeopardyScores(state, wagers = {}, results = {}) {
     }
   }
 
-  markSongPlayed(state, state.currentTurn.songId);
+  markSongPlayed(state, state.currentTurn.songId, globalPlayedIds);
   const winners = computeTopWinners(state.teams);
   state.winnerTeamIds = winners;
   state.gameActive = false;

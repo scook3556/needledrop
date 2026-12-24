@@ -10,7 +10,9 @@ import {
   removeTeam,
   resetGameKeepSetup,
   saveState,
-  clearSavedState
+  clearSavedState,
+  loadGlobalPlayedIds,
+  clearGlobalPlayedIds
 } from './state.js';
 import {
   pickSongForBucket,
@@ -61,10 +63,11 @@ function formatTimer(seconds) {
 }
 
 export class TriviaUI {
-  constructor({ state, allSongs, audioEngine }) {
+  constructor({ state, allSongs, audioEngine, globalPlayedIds = null }) {
     this.state = state;
     this.allSongs = allSongs;
     this.audio = audioEngine;
+    this.globalPlayedIds = Array.isArray(globalPlayedIds) ? globalPlayedIds : loadGlobalPlayedIds();
 
     this.root = document.getElementById('screen-root');
     this.header = document.getElementById('top-header');
@@ -393,7 +396,9 @@ export class TriviaUI {
       pickSongFn: (excludeIds) =>
         pickSongForBucket(this.allSongs, this.state, bucketKey, {
           category: this.state.mode === 'jeopardy' ? bucketKey : null,
-          extraExcludeIds: excludeIds
+          extraExcludeIds: excludeIds,
+          globalPlayedIds: this.globalPlayedIds,
+          onBucketRecycled: (label) => this.showToast(`Deck recycled for ${label}`)
         })
     }));
     this.audio.prefetchBuckets(specs);
@@ -437,7 +442,9 @@ export class TriviaUI {
             pickSongForBucket(this.allSongs, this.state, bucketKey, {
               category: isFinalRound ? null : category,
               difficulty: isFinalRound ? null : difficulty,
-              extraExcludeIds: excludeIds
+              extraExcludeIds: excludeIds,
+              globalPlayedIds: this.globalPlayedIds,
+              onBucketRecycled: (label) => this.showToast(`Deck recycled for ${label}`)
             }),
           { preferredDifficulty: difficulty }
         );
@@ -535,7 +542,9 @@ export class TriviaUI {
     this.audio.refillBucket(bucketKey, (excludeIds) =>
       pickSongForBucket(this.allSongs, this.state, bucketKey, {
         category: this.state.mode === 'jeopardy' ? category || bucketKey : null,
-        extraExcludeIds: excludeIds
+        extraExcludeIds: excludeIds,
+        globalPlayedIds: this.globalPlayedIds,
+        onBucketRecycled: (label) => this.showToast(`Deck recycled for ${label}`)
       })
     );
   }
@@ -602,6 +611,47 @@ export class TriviaUI {
     }
   }
 
+  promptResetPlayedHistory() {
+    const playedCount = this.globalPlayedIds.length;
+    const totalCount = this.allSongs.length;
+    this.openConfirmModal({
+      title: 'Reset Played History?',
+      message: playedCount > 0
+        ? `This puts all ${playedCount.toLocaleString()} played songs back into the ${totalCount.toLocaleString()}-song deck.`
+        : 'Your played history is already empty — all songs are fresh!',
+      confirmText: playedCount > 0 ? 'Reshuffle Deck' : 'OK',
+      confirmClass: playedCount > 0 ? 'btn-danger' : 'btn-primary',
+      onConfirm: () => {
+        if (playedCount === 0) return;
+        clearGlobalPlayedIds();
+        this.globalPlayedIds.splice(0, this.globalPlayedIds.length);
+        this.audio.clearBuffers();
+        this.render();
+        this.showToast('Played history reset — full deck reshuffled!', 'success');
+      }
+    });
+  }
+
+  _renderHistoryCardHtml() {
+    const playedCount = this.globalPlayedIds.length;
+    const totalCount = this.allSongs.length;
+    const pct = totalCount > 0 ? Math.min(100, Math.round((playedCount / totalCount) * 100)) : 0;
+    return `
+      <div class="history-card">
+        <div class="history-meta">
+          <span>Deck Rotation</span>
+          <strong>${playedCount.toLocaleString()} / ${totalCount.toLocaleString()} played (${pct}%)</strong>
+        </div>
+        <div class="progress-track" style="height:6px;">
+          <div class="progress-fill" style="width:${pct}%;"></div>
+        </div>
+        <button id="btn-reset-history" class="btn btn-secondary btn-full history-reset-btn" type="button">
+          ↺ Reset Played History (${playedCount.toLocaleString()} / ${totalCount.toLocaleString()} played)
+        </button>
+      </div>
+    `;
+  }
+
   _renderHome() {
     const hasResume = Boolean(this.state.gameActive && this.state.mode);
     const activeTeam = this.getActiveTeam();
@@ -657,8 +707,14 @@ export class TriviaUI {
             </div>
           </button>
         </div>
+
+        ${this._renderHistoryCardHtml()}
       </section>
     `;
+
+    document.getElementById('btn-reset-history')?.addEventListener('click', () => {
+      this.promptResetPlayedHistory();
+    });
 
     this.root.querySelectorAll('[data-select-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -894,6 +950,8 @@ export class TriviaUI {
 
         ${warningText ? `<div class="helper-warning">${escapeHtml(warningText)}</div>` : ''}
 
+        ${this._renderHistoryCardHtml()}
+
         <div class="sticky-footer">
           <button id="btn-start-game" class="btn btn-primary btn-lg btn-full" type="button" ${canStart ? '' : 'disabled'}>
             Start ${escapeHtml(MODE_LABELS[mode] || 'Game')}
@@ -905,6 +963,10 @@ export class TriviaUI {
     document.getElementById('btn-setup-back')?.addEventListener('click', () => {
       this.state.screen = 'home';
       this.persistAndRender();
+    });
+
+    document.getElementById('btn-reset-history')?.addEventListener('click', () => {
+      this.promptResetPlayedHistory();
     });
 
     document.getElementById('btn-add-team')?.addEventListener('click', () => {
@@ -1695,8 +1757,8 @@ export class TriviaUI {
       const consumedBucket = turn.bucketKey;
 
       const res = this.state.mode === 'sweep'
-        ? applySweepScore(this.state, consumedBucket, points)
-        : applyRaceScore(this.state, points);
+        ? applySweepScore(this.state, consumedBucket, points, this.globalPlayedIds)
+        : applyRaceScore(this.state, points, this.globalPlayedIds);
 
       if (res.won) {
         this.state.screen = 'victory';
@@ -1839,7 +1901,7 @@ export class TriviaUI {
         tileRow: turn.tileRow,
         adjustments,
         winnerTeamId
-      });
+      }, this.globalPlayedIds);
 
       // Silently refill consumed category buffer if tiles remain
       if (remaining > 0) {
@@ -2002,7 +2064,8 @@ export class TriviaUI {
       applyFinalJeopardyScores(
         this.state,
         this.state.finalRound.wagers,
-        this.state.finalRound.results
+        this.state.finalRound.results,
+        this.globalPlayedIds
       );
       this.state.screen = 'victory';
       this.persistAndRender();
